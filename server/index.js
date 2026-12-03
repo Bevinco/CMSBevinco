@@ -10070,6 +10070,89 @@ const MONTH_NAMES_ES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "
 // flujos de las semanas (compras, usado, vendido, diferencias, ingresos),
 // toma la existencia previa de la PRIMERA semana y la existencia de la
 // ULTIMA, y recalcula los porcentajes sobre los totales.
+// --- Mensual desde el reporte "spanned" de Sculpture (QA Mirko, 30-nov) ----
+// El mensual sumaba las semanas. Las cantidades calzan con la nube, pero la
+// plata no: Sculpture, al pedirle el rango completo (Reportes > Variance
+// spanned, periodidFrom..periodid), valoriza la diferencia NETA del mes de
+// cada producto, y sumar semana a semana valoriza cada semana por separado
+// (Tambo cocina nov-2026, Mariscos: +$202.124 sumando semanas, +$142.041 en la
+// nube). Se le pide a Sculpture la misma tabla que mira el equipo.
+async function fetchSculptureSpannedSummary({ client, pidFrom, pidTo }) {
+  const cid = configuredIdentifier(client?.sculptureCid, client?.cid);
+  const area = client?.area || "Food";
+  const baseUrl = client?.sculptureBaseUrl || client?.baseUrl || baseUrlForSculptureArea(area);
+  const accountId = client?.sculptureAccountId || "";
+  const pide = async (forceLogin) => {
+    const inicial = await getSculptureCookie({ forceLogin, baseUrl, accountId });
+    const contexto = await activateSculptureContext({ baseUrl, cid, pid: pidTo, cookie: inicial, accountId });
+    const respuesta = await fetch(new URL("/reports/generate", baseUrl).toString(), {
+      method: "POST",
+      headers: {
+        accept: "text/html, */*; q=0.01",
+        "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+        cookie: contexto.cookie,
+        origin: baseUrl,
+        referer: new URL("/reports/spanned/variance/?spanned", baseUrl).toString(),
+        "x-requested-with": "XMLHttpRequest",
+      },
+      body: new URLSearchParams({ type: "variance", var_type: "category", grouping: "Summary", periodidFrom: String(pidFrom), periodid: String(pidTo), eom: "0", file_format: "" }),
+      signal: AbortSignal.timeout(90000),
+    });
+    return { respuesta, html: await respuesta.text() };
+  };
+  let { respuesta, html } = await pide(false);
+  if ((respuesta.status === 401 || respuesta.status === 403 || looksLikeSculptureLogin(html)) && sculptureAccountById(accountId)) {
+    ({ respuesta, html } = await pide(true));
+  }
+  if (!respuesta.ok || looksLikeSculptureLogin(html)) throw new Error(`Sculpture respondió ${respuesta.status} al reporte del rango`);
+  return parseSculptureTable(html);
+}
+
+// Devuelve la tabla mensual por familia y los totales del rango, o null si
+// las semanas elegidas no son un rango continuo (ahi no hay reporte de
+// Sculpture equivalente y se mantiene la suma de semanas).
+async function tablaMensualDesdeSculpture({ client, incluidos, periodosDelLocal }) {
+  const semanas = (incluidos || []).filter((periodo) => periodo?.startsAt).sort((a, b) => String(a.startsAt).localeCompare(String(b.startsAt)));
+  if (semanas.length < 2) return null;
+  const pidDe = (periodo) => String(periodo.sculpturePid || periodo.pid || String(periodo.id || "").split("-").pop() || "");
+  const primera = semanas[0];
+  const ultima = semanas[semanas.length - 1];
+  if (!/^\d+$/.test(pidDe(primera)) || !/^\d+$/.test(pidDe(ultima))) return null;
+  const enElRango = (periodosDelLocal || []).filter((periodo) => periodo.startsAt && periodo.startsAt >= primera.startsAt && periodo.startsAt <= ultima.startsAt);
+  if (enElRango.length !== semanas.length) return null;
+
+  const tabla = await fetchSculptureSpannedSummary({ client, pidFrom: pidDe(primera), pidTo: pidDe(ultima) });
+  const totales = extractSummaryFamilyTotals(tabla);
+  if (!totales.length) return null;
+  const filas = totales.map((fila) => {
+    const n = fila.n;
+    return {
+      familia: fila.familia,
+      unidad: fila.unidad,
+      prev: n.prev,
+      existencia: n.existencia,
+      compras: n.compras,
+      usado: n.usado,
+      vendido: n.vendido,
+      dif: n.dif,
+      // Mismo criterio que Sculpture: la diferencia sobre lo USADO.
+      difPct: n.usado ? (n.dif / n.usado) * 100 : 0,
+      difCosto: n.difCosto,
+      usadoCosto: n.usadoCosto,
+      vendidoCosto: n.vendidoCosto,
+      ingresos: n.ingresos,
+      costoPct: n.ingresos ? (n.usadoCosto / n.ingresos) * 100 : 0,
+      idealPct: n.ingresos ? (n.vendidoCosto / n.ingresos) * 100 : 0,
+    };
+  });
+  // Fila GRAND TOTAL: la diferencia en plata del mes completo.
+  const encabezados = (tabla.headers || []).map((texto) => String(texto).trim().toLowerCase());
+  const iDifCosto = encabezados.findIndex((texto) => /^diferencia \(costo\)/.test(texto));
+  const total = (tabla.rows || []).find((row) => /grand\s*total/i.test(String(row.values?.[0] || "")));
+  const difCostoTotal = total && iDifCosto >= 0 ? parseNumber(total.values[iDifCosto]) : null;
+  return { filas, difCostoTotal };
+}
+
 function accumulateFamilySummaryTotals(payloads) {
   const order = [];
   const byFamily = new Map();
@@ -10109,7 +10192,9 @@ function accumulateFamilySummaryTotals(payloads) {
       usado: sums.usado,
       vendido: sums.vendido,
       dif: sums.dif,
-      difPct: sums.vendido ? (sums.dif / sums.vendido) * 100 : 0,
+      // Sobre lo USADO, igual que Sculpture (antes sobre lo vendido: Tambo
+      // cocina mostraba Pescado 19,1% y la nube 23,6%; QA Mirko 30-nov).
+      difPct: sums.usado ? (sums.dif / sums.usado) * 100 : 0,
       difCosto: sums.difCosto,
       usadoCosto: sums.usadoCosto,
       vendidoCosto: sums.vendidoCosto,
@@ -10318,6 +10403,45 @@ app.post("/api/module1/monthly/generate", requireAuth, async (request, response)
     source: "mensual",
   });
 
+  // Tabla por familia y diferencias en plata: del reporte del rango completo
+  // de Sculpture cuando las semanas son continuas; si no, suma de semanas.
+  const tablaPorSemanas = accumulateFamilySummaryTotals(payloads);
+  let tablaDelMes = tablaPorSemanas;
+  let fuenteDelMes = "semanas";
+  try {
+    const rango = await tablaMensualDesdeSculpture({ client, incluidos: accumulated.includedPeriods, periodosDelLocal: clientPeriods });
+    if (rango) {
+      const cerca = (a, b) => Math.abs(a - b) <= Math.max(5, Math.abs(b) * 0.01);
+      const semanasPorClave = new Map(tablaPorSemanas.map((fila) => [familyMergeKey(fila.familia), fila]));
+      const rangoPorClave = new Map(rango.filas.map((fila) => [familyMergeKey(fila.familia), fila]));
+      // "Diferencia por familia": se reemplaza solo donde el monto acumulado
+      // era exactamente la suma semanal de esa misma fila de Sculpture (misma
+      // agrupacion); las familias armadas con otra taxonomia no se tocan.
+      accumulated.familyVariances = (accumulated.familyVariances || []).map((item) => {
+        const clave = familyMergeKey(item.family);
+        const semanal = semanasPorClave.get(clave);
+        const delRango = rangoPorClave.get(clave);
+        if (!semanal || !delRango || !cerca(semanal.difCosto, item.amount || 0)) return item;
+        return { ...item, amount: Math.round(delRango.difCosto) };
+      });
+      // Diferencia total del mes: misma regla (solo si el total acumulado
+      // equivalia a la suma de las filas semanales).
+      const sumaSemanal = tablaPorSemanas.reduce((total, fila) => total + (fila.difCosto || 0), 0);
+      if (rango.difCostoTotal !== null && accumulated.summary && cerca(sumaSemanal, accumulated.summary.varianceAmount || 0)) {
+        const soldCost = accumulated.summary.soldCost || 0;
+        accumulated.summary = {
+          ...accumulated.summary,
+          varianceAmount: rango.difCostoTotal,
+          variancePercent: soldCost ? Number(((rango.difCostoTotal / soldCost) * 100).toFixed(1)) : accumulated.summary.variancePercent,
+        };
+      }
+      tablaDelMes = rango.filas;
+      fuenteDelMes = "sculpture-rango";
+    }
+  } catch (error) {
+    console.error("[mensual] reporte del rango no disponible, se suman las semanas:", error.message);
+  }
+
   const reportId = `mensual-${client.id}-${monthKey}`;
   let report = store.reports.find((candidate) => candidate.id === reportId);
   // Aviso (no bloqueo): el modulo avisa que se esta reemplazando un mes ya
@@ -10350,7 +10474,9 @@ app.post("/api/module1/monthly/generate", requireAuth, async (request, response)
     purchaseSuggestions: accumulated.purchaseSuggestions,
     monthlyHistory: accumulated.monthlyHistory,
     stockEfficiency: accumulated.stockEfficiency,
-    familyMonthlyTable: accumulateFamilySummaryTotals(payloads),
+    familyMonthlyTable: tablaDelMes,
+    // De donde salio la tabla del mes: "sculpture-rango" o "semanas".
+    monthlySource: fuenteDelMes,
     stockEfficiencyReport,
     includedPeriods: accumulated.includedPeriods,
     sourceStatus: accumulated.sourceStatus,
