@@ -6910,7 +6910,12 @@ function dynamicReportData(store, report) {
       costPercent: payload.summary?.costPercent || lastHistory.costPercent || 0,
       // Mensual: % ideal ponderado por los ingresos de cada semana, para que
       // el KPI coincida con el Total de la tabla de diferencia (y el PDF).
-      idealCostPercent: report.monthly && history.length
+      // Si el mensual salio del reporte por rango de Sculpture, manda ese
+      // valor: el promedio ponderado de semanas no es el de la nube (Tambo
+      // cocina nov-2026: 26,0 ponderado vs 24,7 en la nube; QA Mirko 4-dic).
+      idealCostPercent: report.monthly && report.monthlySource === "sculpture-rango" && (payload.summary?.idealCostPercent || 0) > 0
+        ? payload.summary.idealCostPercent
+        : report.monthly && history.length
         ? history.reduce((sum, p) => sum + (p.revenue || 0) * (p.idealCostPercent || 0), 0) / Math.max(history.reduce((sum, p) => sum + (p.revenue || 0), 0), 1)
         : lastHistory.idealCostPercent || 0,
       varianceAmount: payload.summary?.varianceAmount || 0,
@@ -6934,6 +6939,17 @@ function dynamicReportData(store, report) {
     // Paridad PDF <-> web del reporte MENSUAL (QA Tamara 28-ago): la pagina
     // dinamica muestra las mismas secciones que el PDF mensual.
     monthlyTable: report.monthly ? (payload.familyMonthlyTable || []) : [],
+    // Totales del mes segun el reporte por rango de Sculpture: la fila Total
+    // de la tabla semanal los usa para decir lo mismo que el encabezado.
+    totalDelRango: report.monthly && report.monthlySource === "sculpture-rango"
+      ? {
+          revenue: payload.summary?.revenue || 0,
+          usedCost: payload.summary?.usedCost || 0,
+          costPercent: payload.summary?.costPercent || 0,
+          idealCostPercent: payload.summary?.idealCostPercent || 0,
+          varianceAmount: payload.summary?.varianceAmount || 0,
+        }
+      : null,
     bottleSizes: report.monthly ? (payload.client?.bottleSizes || {}) : undefined,
     stockEfficiency: report.monthly ? (payload.stockEfficiencyReport || null) : null,
     monthComments: report.monthly ? String(payload.comments || "").trim() : "",
@@ -7694,6 +7710,16 @@ ${printMode ? `<div class="printbar"><button onclick="window.print()">Guardar co
     }).join("");
     var pctReal = t.rev ? (t.used / t.rev) * 100 : 0;
     var pctIdeal = t.rev ? (t.idealCost / t.rev) * 100 : 0;
+    // Mensual tomado del reporte por rango de Sculpture: el Total es el de
+    // la nube, no la suma ni el promedio de las semanas.
+    var tr = data.totalDelRango;
+    if (tr && tr.revenue) {
+      t.rev = tr.revenue;
+      if (tr.usedCost) t.used = tr.usedCost;
+      if (tr.costPercent) pctReal = tr.costPercent;
+      if (tr.idealCostPercent) pctIdeal = tr.idealCostPercent;
+      t.dif = Math.round(tr.varianceAmount || 0);
+    }
     var totPp = Math.round((pctIdeal - pctReal) * 10) / 10;
     document.getElementById("costDiffRows").innerHTML = body +
       (rows.length
