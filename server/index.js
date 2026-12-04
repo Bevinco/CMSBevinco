@@ -10150,7 +10150,19 @@ async function tablaMensualDesdeSculpture({ client, incluidos, periodosDelLocal 
   const iDifCosto = encabezados.findIndex((texto) => /^diferencia \(costo\)/.test(texto));
   const total = (tabla.rows || []).find((row) => /grand\s*total/i.test(String(row.values?.[0] || "")));
   const difCostoTotal = total && iDifCosto >= 0 ? parseNumber(total.values[iDifCosto]) : null;
-  return { filas, difCostoTotal };
+  // Encabezado del mensual (ingresos, % costo real e ideal): tal cual los
+  // muestra la fila GRAND TOTAL de la nube (QA Mirko 4-dic: el ideal de Tambo
+  // barra debia ser 23,3 y el CMS, promediando semanas, mostraba 23,0).
+  const iIdeal = encabezados.findIndex((texto) => texto.includes("ideal") && !texto.includes("(costo)"));
+  const iCosto = encabezados.findIndex((texto) => !texto.includes("ideal") && !texto.includes("(costo)") && /^(costo de|porcentaje de costo|pour|cost)/.test(texto));
+  const iIngresos = encabezados.indexOf("ingresos");
+  const iUsadoCosto = encabezados.findIndex((texto) => texto.startsWith("usado (costo)"));
+  const iVendidoCosto = encabezados.findIndex((texto) => texto.startsWith("vendido (costo)"));
+  const numero = (indice) => (total && indice >= 0 && String(total.values[indice] ?? "").trim() ? parseNumber(String(total.values[indice]).replace("%", "")) : null);
+  const general = total
+    ? { ingresos: numero(iIngresos), costoPct: numero(iCosto), idealPct: numero(iIdeal), usadoCosto: numero(iUsadoCosto), vendidoCosto: numero(iVendidoCosto) }
+    : null;
+  return { filas, difCostoTotal, general, encabezados };
 }
 
 function accumulateFamilySummaryTotals(payloads) {
@@ -10435,6 +10447,21 @@ app.post("/api/module1/monthly/generate", requireAuth, async (request, response)
           variancePercent: soldCost ? Number(((rango.difCostoTotal / soldCost) * 100).toFixed(1)) : accumulated.summary.variancePercent,
         };
       }
+      // Encabezado: los porcentajes y totales de la fila GRAND TOTAL.
+      if (rango.general && accumulated.summary) {
+        const g = rango.general;
+        const resumen = { ...accumulated.summary };
+        if (g.ingresos > 0) resumen.revenue = g.ingresos;
+        if (g.costoPct !== null && g.costoPct > 0) resumen.costPercent = g.costoPct;
+        if (g.idealPct !== null && g.idealPct > 0) resumen.idealCostPercent = g.idealPct;
+        if (g.usadoCosto > 0) resumen.usedCost = g.usadoCosto;
+        if (g.vendidoCosto > 0) {
+          resumen.soldCost = g.vendidoCosto;
+          if (rango.difCostoTotal !== null && resumen.varianceAmount === rango.difCostoTotal) resumen.variancePercent = Number(((rango.difCostoTotal / g.vendidoCosto) * 100).toFixed(1));
+        }
+        accumulated.summary = resumen;
+      }
+      console.log(`[mensual] ${client.id}: encabezado del rango ${JSON.stringify(rango.general)} | columnas: ${rango.encabezados.join(" / ")}`);
       tablaDelMes = rango.filas;
       fuenteDelMes = "sculpture-rango";
     }
