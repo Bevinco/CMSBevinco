@@ -1097,13 +1097,14 @@ function App() {
   const [comprasMixSaving, setComprasMixSaving] = useState(false);
   const [comprasLoading, setComprasLoading] = useState(false);
   const [comprasFilter, setComprasFilter] = useState<"comprar" | "exceso" | "todos" | "excluidos">("comprar");
-  const [comprasData, setComprasData] = useState<{ client: { id: string; name: string; area?: string }; period: { id: string; label: string }; items: SuggestionItem[]; listaSemanal?: ListaSemanal; weeklyItems?: string[]; excluidos?: SuggestionItem[]; excludedItems?: string[]; exclusionesSinCalce?: number } | null>(null);
+  const [comprasData, setComprasData] = useState<{ client: { id: string; name: string; area?: string }; period: { id: string; label: string }; items: SuggestionItem[]; listaSemanal?: ListaSemanal; weeklyItems?: string[]; excluidos?: SuggestionItem[]; excludedItems?: string[]; exclusionesSinCalce?: number; parReferencia?: { pid: string; label: string; aplicados?: number } | null } | null>(null);
   // Editor de la lista de auditoria semanal: null = cerrado, texto = abierto.
   const [weeklyDraft, setWeeklyDraft] = useState<string | null>(null);
   const [savingWeekly, setSavingWeekly] = useState(false);
   // Editor de la lista de productos excluidos (null = cerrado) y productos
   // cuyo boton on/off se esta guardando.
   const [excludedDraft, setExcludedDraft] = useState<string | null>(null);
+  const [parRefSaving, setParRefSaving] = useState(false);
   const [togglingItems, setTogglingItems] = useState<Record<string, boolean>>({});
   const [workStatus, setWorkStatus] = useState<WorkStatus>("idle");
   const [error, setError] = useState("");
@@ -2122,6 +2123,27 @@ function App() {
     }
   }
 
+  // PAR de referencia: el local toma el PAR de otro período (temporada alta)
+  // en vez del PAR del período que se está viendo. Vacío = PAR normal.
+  async function saveParReferencia(clientId: string, pid: string) {
+    if (!clientId || parRefSaving) return;
+    setParRefSaving(true);
+    try {
+      await readJson<{ parReferencia: { pid: string; label: string } | null }>(await fetch(`/api/module1/clients/${clientId}/par-referencia`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pid }),
+      }));
+      setParRefSaving(false);
+      await loadComprasSuggestion(clientId);
+    } catch (refError) {
+      setError(refError instanceof Error ? refError.message : "No se pudo guardar el período de referencia.");
+      setWorkStatus("error");
+    } finally {
+      setParRefSaving(false);
+    }
+  }
+
   async function loadComprasSuggestion(clientId: string) {
     if (!clientId || comprasLoading) return;
     setComprasLoading(true);
@@ -2133,7 +2155,7 @@ function App() {
       if (comprasPeriodPid) query.set("period", comprasPeriodPid);
       const mixParam = comprasMixStockParam();
       if (mixParam) query.set("mixStock", decodeURIComponent(mixParam));
-      const payload = await readJson<{ client: { id: string; name: string }; period: { id: string; label: string }; purchaseRecipients?: string[]; barMixes?: BarMix[]; purchaseParams?: PurchaseParams; items: SuggestionItem[]; listaSemanal?: ListaSemanal; weeklyItems?: string[]; excluidos?: SuggestionItem[]; excludedItems?: string[]; exclusionesSinCalce?: number }>(
+      const payload = await readJson<{ client: { id: string; name: string }; period: { id: string; label: string }; purchaseRecipients?: string[]; barMixes?: BarMix[]; purchaseParams?: PurchaseParams; items: SuggestionItem[]; listaSemanal?: ListaSemanal; weeklyItems?: string[]; excluidos?: SuggestionItem[]; excludedItems?: string[]; exclusionesSinCalce?: number; parReferencia?: { pid: string; label: string; aplicados?: number } | null }>(
         await fetch(`/api/module1/clients/${clientId}/purchase-suggestion${query.toString() ? `?${query.toString()}` : ""}`),
       );
       setComprasData(payload);
@@ -4926,6 +4948,36 @@ function App() {
               {/* Exclusiones: productos que no deben ir en la sugerencia de
                   este local. Se apagan uno a uno con el botón de la tabla o
                   se carga la lista completa aquí (pedido del equipo, 10-nov). */}
+              {/* PAR de referencia: locales de temporada (Maitencillo,
+                  Cachagua) calculan la compra con el PAR de una semana alta
+                  del año anterior. Solo afecta al local donde se configura. */}
+              <div className="compras-semanal">
+                <div>
+                  <p className="eyebrow">PAR de referencia</p>
+                  <small>
+                    {comprasData.parReferencia
+                      ? <><b>Usando el PAR de {comprasData.parReferencia.label}</b>: {comprasData.parReferencia.aplicados || 0} producto(s) de esta tabla lo toman (marcados REF). Los que no existían en ese período, o tienen PAR fijo, siguen con su PAR normal.</>
+                      : "Sin referencia: el PAR sale del período que estás viendo. Elige otro período (por ejemplo una semana de temporada alta) para que la compra se calcule con el PAR de esa semana."}
+                  </small>
+                </div>
+                <div className="par-referencia-control">
+                  <SearchSelect
+                    value={comprasData.parReferencia?.pid ? String(comprasData.parReferencia.pid) : ""}
+                    placeholder={parRefSaving ? "Guardando..." : comprasData.parReferencia?.label || "Sin referencia"}
+                    options={[
+                      { value: "", label: "Sin referencia (PAR normal)" },
+                      ...(comprasData.parReferencia && !comprasPeriods.some((period) => String(period.pid) === String(comprasData.parReferencia?.pid))
+                        ? [{ value: String(comprasData.parReferencia.pid), label: comprasData.parReferencia.label }]
+                        : []),
+                      ...comprasPeriods.map((period) => ({ value: String(period.pid), label: period.label })),
+                    ]}
+                    onChange={(value) => {
+                      if (String(value) === String(comprasData.parReferencia?.pid || "")) return;
+                      saveParReferencia(comprasData.client.id, value);
+                    }}
+                  />
+                </div>
+              </div>
               <div className="compras-semanal">
                 <div>
                   <p className="eyebrow">Productos excluidos</p>
@@ -5128,9 +5180,11 @@ function App() {
                             // Desde el 10-nov el PAR fijo vale para barra y
                             // cocina. Sin fijo, manda el de Sculpture; la
                             // fórmula del CMS es solo respaldo y se marca.
-                            const origen = item.parFijo ? "fijo" : item.parFuente === "cms" ? "cms" : "sculpture";
+                            const origen = item.parFijo ? "fijo" : item.parFuente === "referencia" ? "referencia" : item.parFuente === "cms" ? "cms" : "sculpture";
                             const ayuda = origen === "fijo"
                               ? "PAR fijo cargado en el CMS: manda sobre Sculpture. Bórralo para volver al de Sculpture."
+                              : origen === "referencia"
+                                ? "PAR del período de referencia de este local (temporada alta). Escribe un número para fijarlo en el CMS."
                               : origen === "cms"
                                 ? "Sculpture no trae PAR para este producto: lo calcula la fórmula del CMS como respaldo. Escribe un número para fijarlo."
                                 : "PAR de Sculpture, del mismo período. Escribe un número para fijarlo en el CMS.";
@@ -5150,7 +5204,7 @@ function App() {
                               {/* De dónde salió el PAR, a la vista: SH = Sculpture,
                                   CMS = fórmula de respaldo, FIJO = cargado a mano. */}
                               <small className={`par-origen par-origen-${origen}`} title={ayuda}>
-                                {origen === "fijo" ? "FIJO" : origen === "cms" ? "CMS" : "SH"}
+                                {origen === "fijo" ? "FIJO" : origen === "referencia" ? "REF" : origen === "cms" ? "CMS" : "SH"}
                               </small>
                               </>
                             );

@@ -3963,7 +3963,7 @@ async function completaCostosFaltantes({ client, period, rows, area, baseUrl, ci
   if (cambio) guardaCostosPronto();
 }
 
-function aplicaParFijoSobreSculpture(rows, parFijo) {
+function aplicaParFijoSobreSculpture(rows, parFijo, fuente = "fijo") {
   for (const row of rows) {
     const record = row.record || {};
     const name = pickRecordValue(record, ["itemName", "item"], "") || pickRecordValueFuzzy(record, /nombreArt/i) || row.values?.[0] || "";
@@ -3972,15 +3972,70 @@ function aplicaParFijoSobreSculpture(rows, parFijo) {
     if (!Number.isFinite(fijo) || fijo < 0) continue;
     const onHand = parseNumber(record.existencia);
     const unitCost = parseNumber(pickRecordValueFuzzy(record, /costoUnit/i));
-    const sugerido = Math.max(Math.ceil(fijo - onHand - 1e-9), 0);
+    // Barra: Sculpture entrega la Orden en la unidad de compra ("CASE (24)" =
+    // cajas de 24). Con el PAR de referencia la orden se calcula igual, en
+    // cajas, para que la columna no mezcle cajas con unidades sueltas. El PAR
+    // fijo conserva su calculo de siempre (unidades).
+    const cajaTexto = fuente === "referencia" ? String(record.ordenUDM ?? pickRecordValueFuzzy(record, /ordenUDM/i) ?? "") : "";
+    const cajaLeida = Number((cajaTexto.match(/\(\s*(\d+(?:\.\d+)?)\s*\)/) || [])[1]);
+    const porCaja = Number.isFinite(cajaLeida) && cajaLeida > 0 ? cajaLeida : 1;
+    const sugerido = Math.max(Math.ceil((fijo - onHand) / porCaja - 1e-9), 0);
     record.par = String(fijo);
     record.orden = sugerido ? String(sugerido) : "";
-    record.costoPedido = sugerido && unitCost ? `$${Math.round(sugerido * unitCost)}` : "";
-    record.parFuente = "fijo";
+    record.costoPedido = sugerido && unitCost ? `$${Math.round(sugerido * porCaja * unitCost)}` : "";
+    record.parFuente = fuente;
   }
 }
 
-function enrichKitchenIntelipar(rows, { daysInPeriod = 7, params = {}, force = false, parFijo = null } = {}) {
+// PAR DE REFERENCIA (pedido del equipo, 09-dic): para locales de temporada
+// (Maitencillo, Cachagua) el PAR del periodo actual se toma de OTRO periodo
+// del mismo local (ej. 19-25 dic 2025, semana alta), para que la sugerencia se
+// adelante al alza de la demanda. Se configura por local en
+// client.parReferencia = { pid, label, startsAt, endsAt }; los locales sin
+// ese campo no cambian en nada.
+// Devuelve { clavePar(nombre): PAR } con los productos que en el periodo de
+// referencia tienen PAR > 0, o null si el local no tiene referencia o
+// Sculpture no respondio (en ese caso se usa el PAR normal).
+const cacheParReferencia = new Map();
+const PAR_REFERENCIA_VIGENCIA_MS = 10 * 60 * 1000;
+
+async function mapaParReferencia(client) {
+  const referencia = client?.parReferencia;
+  const pid = configuredIdentifier(referencia?.pid);
+  const cid = configuredIdentifier(client?.sculptureCid, client?.cid);
+  if (!pid || !cid) return null;
+  const area = client?.area || "Food";
+  const esCocina = /food/i.test(area);
+  const clave = `${cid}:${area}:${pid}:${JSON.stringify(client?.purchaseParams || {})}`;
+  const guardado = cacheParReferencia.get(clave);
+  if (guardado && Date.now() - guardado.cuando < PAR_REFERENCIA_VIGENCIA_MS) return guardado.mapa;
+  try {
+    const baseUrl = client?.sculptureBaseUrl || client?.baseUrl || baseUrlForSculptureArea(area);
+    const data = await fetchSculptureInternalReport({ type: "intelipar", cid, pid, area, baseUrl, accountId: client?.sculptureAccountId || "" });
+    const ms = referencia.startsAt && referencia.endsAt ? Date.parse(referencia.endsAt) - Date.parse(referencia.startsAt) : 0;
+    const daysInPeriod = ms > 0 ? Math.round(ms / 86400000) + 1 : 7;
+    // Mismo calculo que el periodo normal, pero sobre el periodo de
+    // referencia: PAR de Sculpture si lo trae y, en cocina, la formula del CMS
+    // con el consumo de ESA semana cuando Sculpture no lo trae.
+    enrichKitchenIntelipar(data.rows || [], { daysInPeriod, params: client?.purchaseParams, force: esCocina });
+    const mapa = {};
+    for (const row of data.rows || []) {
+      const record = row.record || {};
+      const name = pickRecordValue(record, ["itemName", "item"], "") || pickRecordValueFuzzy(record, /nombreArt/i) || row.values?.[0] || "";
+      if (!name || isTotalRow(name) || /:\s*$/.test(name) || !record.parFuente) continue;
+      const par = parseNumber(record.par);
+      if (Number.isFinite(par) && par > 0) mapa[clavePar(name)] = par;
+    }
+    if (cacheParReferencia.size > 20) cacheParReferencia.clear();
+    cacheParReferencia.set(clave, { cuando: Date.now(), mapa });
+    return mapa;
+  } catch (error) {
+    console.error("[par-referencia] no se pudo leer el periodo de referencia:", error.message);
+    return null;
+  }
+}
+
+function enrichKitchenIntelipar(rows, { daysInPeriod = 7, params = {}, force = false, parFijo = null, parReferencia = null } = {}) {
   const { suggestionDays, extraDays, coverage } = { ...KITCHEN_PURCHASE_DEFAULTS, ...params };
   const hasNativeSuggestion = (rows || []).some((row) => {
     const record = row.record || {};
@@ -3995,6 +4050,9 @@ function enrichKitchenIntelipar(rows, { daysInPeriod = 7, params = {}, force = f
     // Barra: el PAR, la orden y el costo vienen de Sculpture y se respetan.
     // Solo los productos con PAR FIJO cargado en el CMS se recalculan con ese
     // valor (pedido del equipo, 10-nov: PAR fijo para todos los clientes).
+    // El PAR de referencia (otro periodo del mismo local) va antes, para que
+    // el fijo cargado a mano siga mandando sobre el.
+    if (parReferencia && Object.keys(parReferencia).length) aplicaParFijoSobreSculpture(rows, parReferencia, "referencia");
     if (parFijo && Object.keys(parFijo).length) aplicaParFijoSobreSculpture(rows, parFijo);
     for (const row of rows) {
       const record = row.record || {};
@@ -4067,10 +4125,14 @@ function enrichKitchenIntelipar(rows, { daysInPeriod = 7, params = {}, force = f
     const usaParFijo = Number.isFinite(parCargado) && parCargado >= 0;
     const parSculptureTexto = String(record.par ?? "").trim();
     const parSculpture = parSculptureTexto ? parseNumber(parSculptureTexto) : NaN;
-    const usaParSculpture = !usaParFijo && Number.isFinite(parSculpture) && parSculpture >= 0;
+    // 1b. referencia: PAR del periodo de referencia del local (temporada alta),
+    //     solo en los locales que lo tienen configurado.
+    const parDeReferencia = !usaParFijo && parReferencia ? Number(parReferencia[clavePar(name)]) : NaN;
+    const usaParReferencia = Number.isFinite(parDeReferencia) && parDeReferencia > 0;
+    const usaParSculpture = !usaParFijo && !usaParReferencia && Number.isFinite(parSculpture) && parSculpture >= 0;
     // Sin consumo ni stock solo se omite si tampoco hay un PAR definido: con
     // PAR de Sculpture o fijo, existencia 0 significa comprar hasta el PAR.
-    if (!consumption && !onHand && !usaParFijo && !usaParSculpture) continue;
+    if (!consumption && !onHand && !usaParFijo && !usaParReferencia && !usaParSculpture) continue;
 
     const daily = consumption / Math.max(daysInPeriod, 1);
     // El epsilon evita que el redondeo hacia arriba infle valores exactos por
@@ -4078,12 +4140,14 @@ function enrichKitchenIntelipar(rows, { daysInPeriod = 7, params = {}, force = f
     const roundUp = (value) => Math.ceil(value - 1e-9);
     const par = usaParFijo
       ? parCargado
+      : usaParReferencia
+        ? parDeReferencia
       : usaParSculpture
         // El PAR de Sculpture siempre hacia arriba: 24,4 es 25, no 24
         // (pedido del equipo, 19-nov).
         ? roundUp(parSculpture)
         : roundUp(daily * (suggestionDays + extraDays) * (1 + coverage));
-    record.parFuente = usaParFijo ? "fijo" : usaParSculpture ? "sculpture" : "cms";
+    record.parFuente = usaParFijo ? "fijo" : usaParReferencia ? "referencia" : usaParSculpture ? "sculpture" : "cms";
     const suggested = Math.max(roundUp(par - onHand), 0);
     // Si el costo unitario es un outlier de la propia tabla, el dato viene mal
     // desde Sculpture: se conservan las CANTIDADES (par, orden, dias), que no
@@ -4353,7 +4417,7 @@ async function syncSculptureSources(store, report, requestBody = {}) {
         const isKitchenTable = /food/i.test(area);
         if (isKitchenTable) applyEffectiveInventory(data.rows, detailedStockUnits, client);
         await completaCostosFaltantes({ client, period: periodForDays, rows: data.rows, area, baseUrl, cid });
-        enrichKitchenIntelipar(data.rows, { daysInPeriod, params: client?.purchaseParams, force: isKitchenTable, parFijo: client?.parFijo });
+        enrichKitchenIntelipar(data.rows, { daysInPeriod, params: client?.purchaseParams, force: isKitchenTable, parFijo: client?.parFijo, parReferencia: await mapaParReferencia(client) });
 
         // Lo que hay que comprar primero: mayor costo de pedido o exceso.
         const suggestionRows = [...data.rows]
@@ -8455,6 +8519,36 @@ app.patch("/api/module1/clients/:clientId/excluded-items", requireAuth, async (r
   response.json({ excludedItems: lista, total: lista.length });
 });
 
+// Periodo de referencia del PAR de un local: {pid} lo fija, {pid: ""} lo
+// quita y el local vuelve al PAR normal del periodo.
+app.patch("/api/module1/clients/:clientId/par-referencia", requireAuth, async (request, response) => {
+  const store = await readStore();
+  const client = store.clients.find((candidate) => candidate.id === request.params.clientId);
+  if (!client) { response.status(404).json({ error: "No se encontró el restaurante." }); return; }
+  const pid = configuredIdentifier(request.body?.pid);
+  if (!pid) {
+    delete client.parReferencia;
+    await writeStore(store);
+    response.json({ parReferencia: null });
+    return;
+  }
+  let periodos = [];
+  try {
+    periodos = await fetchSculpturePeriodsForClient({
+      baseUrl: client.sculptureBaseUrl || baseUrlForSculptureArea(client.area),
+      cid: configuredIdentifier(client.sculptureCid, client.cid),
+      accountId: client.sculptureAccountId || "",
+    });
+  } catch {
+    periodos = [];
+  }
+  const periodo = periodos.find((candidate) => String(candidate.pid) === pid);
+  if (!periodo) { response.status(404).json({ error: "Ese periodo no existe en Sculpture para este restaurante." }); return; }
+  client.parReferencia = { pid, label: periodo.label || "", startsAt: periodo.startsAt || "", endsAt: periodo.endsAt || "" };
+  await writeStore(store);
+  response.json({ parReferencia: client.parReferencia });
+});
+
 app.patch("/api/module1/clients/:clientId/purchase-params", requireAuth, async (request, response) => {
   const store = await readStore();
   const client = store.clients.find((candidate) => candidate.id === request.params.clientId);
@@ -11441,7 +11535,7 @@ async function computeSuggestionItemsSinFila({ client, period, mixStock, soloSem
     baseUrl: client?.sculptureBaseUrl || client?.baseUrl || baseUrlForSculptureArea(client?.area || "Food"),
     cid,
   });
-  enrichKitchenIntelipar(data.rows, { daysInPeriod, params: client?.purchaseParams, force: isKitchenTable, parFijo: client?.parFijo });
+  enrichKitchenIntelipar(data.rows, { daysInPeriod, params: client?.purchaseParams, force: isKitchenTable, parFijo: client?.parFijo, parReferencia: await mapaParReferencia(client) });
 
   const todosLosItems = data.rows
     .map((row) => {
@@ -11895,6 +11989,11 @@ app.get("/api/module1/clients/:clientId/purchase-suggestion", requireAuth, async
       excluidos,
       exclusionesSinCalce,
       excludedItems: client.excludedItems || [],
+      // Periodo de referencia del PAR (solo locales que lo tienen) y cuantos
+      // productos de la tabla lo estan usando.
+      parReferencia: client.parReferencia
+        ? { ...client.parReferencia, aplicados: items.filter((item) => item.parFuente === "referencia").length }
+        : null,
       items,
     });
   } catch (error) {

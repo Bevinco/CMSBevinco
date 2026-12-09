@@ -5132,3 +5132,5 @@ h1, h2, h3 { font-weight: 800; letter-spacing: -0.02em; }
 .par-origen-sculpture { background: rgba(0, 30, 67, 0.08); color: #001e43; }
 .par-origen-cms { background: rgba(201, 143, 10, 0.16); color: #6b4e08; }
 .par-origen-fijo { background: rgba(144, 191, 79, 0.2); color: #3f6a12; }
+.par-origen-referencia { background: rgba(0, 30, 67, 0.85); color: #fff; }
+.par-referencia-control { min-width: 240px; }
