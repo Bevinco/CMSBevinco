@@ -1,4 +1,5 @@
 import path from "node:path";
+import { createCmsStore } from "./cms-store.js";
 import crypto from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
@@ -55,7 +56,6 @@ const supabaseKey =
   process.env.VITE_SUPABASE_ANON_KEY ||
   "";
 const supabaseConfigured = Boolean(supabaseUrl && supabaseKey);
-let hydrationPromise = null;
 const supabaseStatus = {
   configured: supabaseConfigured,
   restored: false,
@@ -74,88 +74,11 @@ function supabaseHeaders() {
   };
 }
 
-function hydrateStoreFromSupabase() {
-  if (!supabaseConfigured) return Promise.resolve();
-  // Promesa compartida: TODAS las peticiones del arranque esperan la misma
-  // hidratacion. Sin esto, una escritura temprana (login dispara varias
-  // peticiones en paralelo) pisaba el respaldo remoto con el store de muestras.
-  if (!hydrationPromise) hydrationPromise = performSupabaseHydration();
-  return hydrationPromise;
-}
-
-async function performSupabaseHydration() {
-  try {
-    const response = await fetch(`${supabaseUrl}/rest/v1/cms_store?id=eq.1&select=data`, {
-      headers: supabaseHeaders(),
-      // Sin timeout, una conexion colgada dejaba la hidratacion pendiente para
-      // siempre y el CMS operando con el store de muestras.
-      signal: AbortSignal.timeout(20000),
-    });
-    if (!response.ok) {
-      supabaseStatus.lastError = `Lectura rechazada (${response.status}). Revisa URL, clave service_role y la tabla cms_store.`;
-      console.error("[supabase] lectura fallo:", response.status, (await response.text()).slice(0, 200));
-      supabaseStatus.hydrated = false;
-      hydrationPromise = null; // reintentar en la proxima peticion
-      return;
-    }
-    const rows = await response.json();
-    const remote = rows?.[0]?.data;
-    if (remote && typeof remote === "object" && Array.isArray(remote.reports)) {
-      await fsPromisesMkdir();
-      const tempPath = `${moduleStorePath}.tmp`;
-      await fs.writeFile(tempPath, JSON.stringify(remote));
-      await fs.rename(tempPath, moduleStorePath);
-      supabaseStatus.restored = true;
-      supabaseStatus.hydrated = true;
-      supabaseStatus.lastOkAt = new Date().toISOString();
-      cachedStore = null; // el archivo recien restaurado manda sobre cualquier cache previa
-      console.log(`[supabase] store restaurado (${remote.reports.length} reportes, ${(remote.criteriaDocuments || []).length} criterios)`);
-    } else {
-      supabaseStatus.hydrated = true;
-      supabaseStatus.lastOkAt = new Date().toISOString();
-      console.log("[supabase] sin respaldo previo; se creara al primer guardado");
-    }
-  } catch (error) {
-    supabaseStatus.lastError = `No se pudo restaurar el respaldo: ${error.message}`;
-    console.error("[supabase] no se pudo hidratar el store:", error.message);
-    supabaseStatus.hydrated = false;
-    hydrationPromise = null; // reintentar en la proxima peticion
-  }
-}
-
-async function fsPromisesMkdir() {
-  await fs.mkdir(dataDir, { recursive: true });
-}
-
-async function persistStoreToSupabase(store, json = "") {
-  if (!supabaseConfigured) return;
-  // CANDADO DE SEGURIDAD: si la restauracion desde Supabase nunca se logro en
-  // este arranque, el proceso puede estar sirviendo el store de MUESTRAS.
-  // Escribir en ese estado sobrescribiria el respaldo bueno con datos vacios.
-  if (!supabaseStatus.hydrated) {
-    supabaseStatus.lastError = "Respaldo bloqueado: la restauración inicial no se ha completado (protege el respaldo remoto).";
-    console.error("[supabase] escritura BLOQUEADA: hidratacion pendiente o fallida");
-    return;
-  }
-  try {
-    const response = await fetch(`${supabaseUrl}/rest/v1/cms_store?on_conflict=id`, {
-      method: "POST",
-      headers: { ...supabaseHeaders(), prefer: "resolution=merge-duplicates,return=minimal" },
-      body: `[{"id":1,"data":${json || JSON.stringify(store)},"updated_at":${JSON.stringify(new Date().toISOString())}}]`,
-      signal: AbortSignal.timeout(20000),
-    });
-    if (!response.ok) {
-      supabaseStatus.lastError = `Escritura rechazada (${response.status}). Revisa que la clave sea la service_role.`;
-      console.error("[supabase] escritura fallo:", response.status, (await response.text()).slice(0, 200));
-    } else {
-      supabaseStatus.lastError = "";
-      supabaseStatus.lastOkAt = new Date().toISOString();
-    }
-  } catch (error) {
-    supabaseStatus.lastError = `No se pudo respaldar: ${error.message}`;
-    console.error("[supabase] no se pudo respaldar el store:", error.message);
-  }
-}
+// En producción nunca se sustituye un fallo de red por datos de muestra.
+const remoteStore = supabaseConfigured ? createCmsStore({
+  url: supabaseUrl, headers: supabaseHeaders, status: supabaseStatus,
+  prepare: prepareStore,
+}) : null;
 
 const sculptureBaseUrl =
   process.env.SCULPTURE_BASE_URL || "https://beta.food.sculpturehospitality.com";
@@ -1427,20 +1350,10 @@ async function ensureStore() {
   }
 }
 
-// Cache en memoria del store: re-leer y re-parsear el JSON completo (varios
-// MB con 141 reportes) en CADA peticion creaba una copia del grafo de objetos
-// por request concurrente y disparaba los OOM de 512MB en Render. Node es
-// single-thread: una sola instancia compartida es segura, se invalida al
-// escribir, y de paso corrige el "lost update" entre requests simultaneas
-// (antes cada una escribia SU copia y la ultima pisaba a la primera).
+// El archivo y las muestras solo se usan al trabajar sin Supabase.
 let cachedStore = null;
 let storeLoadPromise = null;
-
 async function loadStore() {
-  await hydrateStoreFromSupabase();
-  // Una escritura pudo completar mientras esperabamos la hidratacion (y una
-  // hidratacion exitosa invalida la cache para releer el archivo restaurado).
-  if (cachedStore) return cachedStore;
   await ensureStore();
   const raw = await fs.readFile(moduleStorePath, "utf8");
   let store;
@@ -1454,6 +1367,12 @@ async function loadStore() {
     await fs.writeFile(moduleStorePath, JSON.stringify(rebuilt, null, 2));
     store = rebuilt;
   }
+  prepareStore(store);
+  cachedStore = store;
+  return store;
+}
+
+function prepareStore(store) {
   store.clients ||= [];
   store.periods ||= [];
   store.reports ||= [];
@@ -1464,8 +1383,6 @@ async function loadStore() {
   store.tasks ||= [];
   store.notifications ||= [];
   migrateSculptureModuleNames(store);
-  cachedStore = store;
-  return store;
 }
 
 // Migracion unica: clientes cuyo modulo quedo mal clasificado por el nombre
@@ -1506,19 +1423,9 @@ function migrateSculptureModuleNames(store) {
   if (changed) console.log(`[migracion] modulo corregido en ${changed} cliente(s)`);
 }
 
-function supabaseHydrationOk() {
-  return !supabaseConfigured || supabaseStatus.hydrated === true;
-}
-
 function readStore() {
-  // La cache solo vale si la restauracion inicial se completo: si fallo (red
-  // caida justo en el arranque), se reintenta en cada peticion en vez de
-  // quedarse sirviendo el store de muestras para siempre.
-  if (cachedStore && supabaseHydrationOk()) return Promise.resolve(cachedStore);
-  // El login dispara varias peticiones en paralelo. Todas deben compartir no
-  // solo la hidratacion de Supabase, sino tambien UNA lectura y UN parseo del
-  // JSON local; de lo contrario cada request conserva su propia copia del
-  // grafo durante el arranque y vuelve a presionar el limite de 512MB.
+  if (remoteStore) return remoteStore.read();
+  if (cachedStore) return Promise.resolve(cachedStore);
   if (!storeLoadPromise) {
     storeLoadPromise = loadStore().finally(() => {
       storeLoadPromise = null;
@@ -1535,6 +1442,7 @@ function readStore() {
 let escrituraEnCurso = Promise.resolve();
 let escrituraEnEspera = null;
 function writeStore(store) {
+  if (remoteStore) return remoteStore.write(store);
   cachedStore = store;
   if (escrituraEnEspera) return escrituraEnEspera;
   const turno = escrituraEnCurso.then(() => {
@@ -1557,7 +1465,6 @@ async function escribeStoreAhora(store) {
   const json = JSON.stringify(store);
   await fs.writeFile(tempPath, json);
   await fs.rename(tempPath, moduleStorePath);
-  await persistStoreToSupabase(store, json);
 }
 
 function findReport(store, reportId) {
@@ -3874,12 +3781,34 @@ function filasDeProductoConCosto(rows) {
   return salida;
 }
 
+// La lectura ahora es independiente por petición. Conserva únicamente los
+// costos que aprendió cada local y aplícalos sobre su última versión.
 let guardadoDeCostosPendiente = null;
-function guardaCostosPronto() {
+const cambiosDeCosto = new Map();
+function guardaCostosPronto(client) {
+  if (!client?.id) return;
+  const pendientes = cambiosDeCosto.get(client.id) || { costos: {}, buscados: {} };
+  Object.assign(pendientes.buscados, client.costosBuscados);
+  for (const [key, item] of Object.entries(client.ultimosCostos || {})) {
+    if ((item.fin || "") >= (pendientes.costos[key]?.fin || "")) pendientes.costos[key] = item;
+  }
+  cambiosDeCosto.set(client.id, pendientes);
   clearTimeout(guardadoDeCostosPendiente);
   guardadoDeCostosPendiente = setTimeout(async () => {
+    const pending = new Map(cambiosDeCosto);
+    cambiosDeCosto.clear();
     try {
-      await writeStore(await readStore());
+      const store = await readStore();
+      for (const row of store.clients) {
+        const delta = pending.get(row.id);
+        if (!delta) continue;
+        row.ultimosCostos ||= {};
+        row.costosBuscados = { ...row.costosBuscados, ...delta.buscados };
+        for (const [key, item] of Object.entries(delta.costos)) {
+          if ((item.fin || "") >= (row.ultimosCostos[key]?.fin || "")) row.ultimosCostos[key] = item;
+        }
+      }
+      await writeStore(store);
     } catch (error) {
       console.error("[costos] no se pudo guardar el ultimo costo:", error.message);
     }
@@ -3960,7 +3889,7 @@ async function completaCostosFaltantes({ client, period, rows, area, baseUrl, ci
     const orden = parseNumber(record.orden);
     if (orden > 0 && !parseNumber(record.costoPedido)) record.costoPedido = `$${Math.round(orden * conocido.costo)}`;
   }
-  if (cambio) guardaCostosPronto();
+  if (cambio) guardaCostosPronto(client);
 }
 
 function aplicaParFijoSobreSculpture(rows, parFijo, fuente = "fijo") {
@@ -9110,13 +9039,7 @@ app.get("/api/module1/tasks", requireAuth, async (request, response) => {
   const automated = applyTaskAutomations(store);
   const overdueChanged = checkOverdueTasks(store);
   if (automated || overdueChanged) {
-    // La persistencia no puede tumbar la lectura: si el disco/Supabase
-    // fallara, los cambios ya viven en la cache y se reintentan luego.
-    try {
-      await writeStore(store);
-    } catch (error) {
-      console.error("[tareas] persistencia de automatizaciones fallo:", error.message);
-    }
+    await writeStore(store);
   }
   const me = request.session?.email || request.session?.username || "";
   response.json({
@@ -9519,7 +9442,7 @@ app.post("/api/module1/import-samples", requireAuth, async (_request, response) 
   const existingStore = await readStore();
   const sampleStore = await buildStoreFromSamples();
   sampleStore.criteriaDocuments = existingStore.criteriaDocuments || [];
-  await writeStore(sampleStore);
+  await writeStore(Object.assign(existingStore, sampleStore));
   const report = sampleStore.reports[0];
   response.json({
     clients: sampleStore.clients,
@@ -12716,7 +12639,8 @@ app.use((error, _request, response, _next) => {
   console.error("[error]", error?.stack || error?.message || error);
   if (response.headersSent) return;
   response.status(error?.status || 500).json({
-    error: "Error interno del servidor. Intenta de nuevo en unos segundos.",
+    error: [409, 503].includes(error?.status) && error.cmsFailure
+      ? error.message : "Error interno del servidor. Intenta de nuevo en unos segundos.",
   });
 });
 
