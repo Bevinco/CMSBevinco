@@ -24,6 +24,45 @@ export function changesFor(base, candidate) {
   return { fields, lists };
 }
 
+// The snapshot is plain JSON, so its strings can be shared between copies.
+// structuredClone duplicated every string (and a serialized buffer) per request.
+export function cloneJson(value) {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(cloneJson);
+  const out = {};
+  for (const key of Object.keys(value)) out[key] = cloneJson(value[key]);
+  return out;
+}
+
+const viaJson = (value) => {
+  const text = JSON.stringify(value);
+  return text === undefined ? undefined : JSON.parse(text);
+};
+function reuse(old, value) {
+  if (equal(old, value)) return old;
+  const clean = viaJson(value);
+  return equal(old, clean) ? old : clean;
+}
+// Same result as JSON.parse(JSON.stringify(store)), but every row that did not
+// change keeps pointing to the base version. A full second copy per save filled
+// the 256 MB heap when several people worked at once (outage of 2026-12-24).
+// The caller's live objects are never kept: changed rows are always re-parsed.
+export function normalizeAgainst(base, store) {
+  const out = {};
+  for (const [key, value] of Object.entries(store)) {
+    const old = base[key];
+    if (Array.isArray(old) && Array.isArray(value)) {
+      const byId = listById(old) ? new Map(old.map((row) => [row.id, row])) : null;
+      const rows = value.map((row, i) => reuse(byId ? byId.get(row?.id) : old[i], row) ?? null);
+      out[key] = rows.length === old.length && rows.every((row, i) => row === old[i]) ? old : rows;
+      continue;
+    }
+    const clean = reuse(old, value);
+    if (clean !== undefined) out[key] = clean;
+  }
+  return out;
+}
+
 function conflict() {
   return Object.assign(new Error("Otro usuario guardó cambios. Actualiza el CMS antes de continuar."), { status: 409 });
 }
@@ -116,7 +155,7 @@ export function createCmsStore({ url, headers, status, prepare, request = fetch 
   async function read() {
     try {
       const snapshot = await latest();
-      const copy = structuredClone(snapshot.data);
+      const copy = cloneJson(snapshot.data);
       bases.set(copy, snapshot);
       prepare(copy);
       return copy;
@@ -128,7 +167,7 @@ export function createCmsStore({ url, headers, status, prepare, request = fetch 
     const original = bases.get(store);
     if (!original) throw conflict();
     // Strip undefined and JSON-normalize data before publishing any cache.
-    const local = JSON.parse(JSON.stringify(store));
+    const local = normalizeAgainst(original.data, store);
     let snapshot = original;
     try {
       for (let i = 0; i < 3; i++) {
@@ -145,7 +184,8 @@ export function createCmsStore({ url, headers, status, prepare, request = fetch 
           return;
         }
         if (version !== null) throw new Error("Confirmación de guardado inválida.");
-        cache = null;
+        // load() checks the revision first, so a cache another request already
+        // refreshed is reused instead of downloading the whole CMS again.
         snapshot = await load();
       }
       throw conflict();
