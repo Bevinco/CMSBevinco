@@ -63,8 +63,41 @@ export function normalizeAgainst(base, store) {
   return out;
 }
 
-function conflict() {
-  return Object.assign(new Error("Otro usuario guardó cambios. Actualiza el CMS antes de continuar."), { status: 409 });
+// reason only goes to the server log: which record collided, never its contents.
+function conflict(reason = "") {
+  return Object.assign(new Error("Otro usuario guardó cambios. Actualiza el CMS antes de continuar."), { status: 409, reason });
+}
+
+// While a report is being generated the server itself saves the costs it has
+// learned for that client (guardaCostosPronto). Both writes touch the client
+// row, so the report was rejected as if somebody else had edited it. These two
+// maps are merged key by key; any other field changed on both sides is still a
+// conflict.
+const LEARNED = ["ultimosCostos", "costosBuscados"];
+function mergeLearnedCosts(base, desired, current) {
+  if (!base || !desired || !current) return null;
+  const rest = (row) => {
+    const copy = { ...row };
+    for (const field of LEARNED) delete copy[field];
+    return copy;
+  };
+  const a = rest(base), b = rest(desired), c = rest(current);
+  let out;
+  if (equal(a, c) || equal(b, c)) out = { ...desired };
+  else if (equal(a, b)) out = { ...current };
+  else return null;
+  for (const field of LEARNED) {
+    if (!desired[field] && !current[field]) continue;
+    const merged = { ...current[field] };
+    for (const [key, value] of Object.entries(desired[field] || {})) {
+      if (equal(value, base[field]?.[key])) continue;
+      // Same rule as guardaCostosPronto: an older period never replaces a newer cost.
+      if (field === "ultimosCostos" && (value?.fin || "") < (merged[key]?.fin || "")) continue;
+      merged[key] = value;
+    }
+    out[field] = merged;
+  }
+  return out;
 }
 
 // Only replay changes to independent objects. Do not replay an HTTP operation,
@@ -82,18 +115,23 @@ export function mergeIndependent(base, local, remote) {
       out[key] = { ...current };
       for (const [user, value] of Object.entries(desired)) {
         if (old?.[user] === value) continue;
-        if (old?.[user] !== current?.[user] && current?.[user] !== value) throw conflict();
+        if (old?.[user] !== current?.[user] && current?.[user] !== value) throw conflict(key);
         out[key][user] = value;
       }
       continue;
     }
-    if (![old, current, desired].every(listById)) throw conflict();
+    if (![old, current, desired].every(listById)) throw conflict(key);
     const byId = (list) => new Map(list.map((row) => [row.id, row]));
     const a = byId(old), b = byId(desired), c = byId(current);
     const replacements = new Map();
     for (const id of new Set([...a.keys(), ...b.keys()])) {
       if (equal(a.get(id), b.get(id)) || equal(b.get(id), c.get(id))) continue;
-      if (!equal(a.get(id), c.get(id))) throw conflict();
+      if (!equal(a.get(id), c.get(id))) {
+        const merged = key === "clients" ? mergeLearnedCosts(a.get(id), b.get(id), c.get(id)) : null;
+        if (!merged) throw conflict(`${key}/${id}`);
+        replacements.set(id, merged);
+        continue;
+      }
       if (a.has(id)) replacements.set(id, b.get(id));
     }
     const kept = current.flatMap((row) => {
@@ -107,6 +145,9 @@ export function mergeIndependent(base, local, remote) {
   }
   return out;
 }
+
+// Another server can still get in first, for example during a deploy.
+const ATTEMPTS = 6;
 
 export function createCmsStore({ url, headers, status, prepare, request = fetch }) {
   let cache, loading;
@@ -126,7 +167,7 @@ export function createCmsStore({ url, headers, status, prepare, request = fetch 
     cache = null;
     status.hydrated = false;
     status.lastError = error.status === 409 ? error.message : "No se pudo confirmar el estado del CMS. Actualiza antes de volver a intentar.";
-    console.error("[cms_store]", error.message);
+    console.error("[cms_store]", error.message, error.reason ? `(${error.reason})` : "");
     return Object.assign(new Error(status.lastError), { status: error.status === 409 ? 409 : 503, cmsFailure: true });
   }
   function publish(data, version) {
@@ -163,14 +204,23 @@ export function createCmsStore({ url, headers, status, prepare, request = fetch 
       throw failed(error);
     }
   }
-  async function write(store) {
+  // Two saves sent at once made one of them lose its turn in the database, and
+  // three lost turns were reported as a conflict even when nobody had touched
+  // the same record. Saves of this server now go one after the other.
+  let queue = Promise.resolve();
+  function write(store) {
+    const turn = queue.then(() => save(store));
+    queue = turn.then(() => undefined, () => undefined);
+    return turn;
+  }
+  async function save(store) {
     const original = bases.get(store);
-    if (!original) throw conflict();
+    if (!original) throw conflict("sin lectura previa");
     // Strip undefined and JSON-normalize data before publishing any cache.
     const local = normalizeAgainst(original.data, store);
     let snapshot = original;
     try {
-      for (let i = 0; i < 3; i++) {
+      for (let i = 0; i < ATTEMPTS; i++) {
         const candidate = i === 0 ? local : mergeIndependent(original.data, local, snapshot.data);
         const changes = changesFor(snapshot.data, candidate);
         if (!Object.keys(changes.fields).length && !Object.keys(changes.lists).length) return;
@@ -188,7 +238,7 @@ export function createCmsStore({ url, headers, status, prepare, request = fetch 
         // refreshed is reused instead of downloading the whole CMS again.
         snapshot = await load();
       }
-      throw conflict();
+      throw conflict(`${ATTEMPTS} intentos sin turno`);
     } catch (error) {
       throw failed(error);
     }
