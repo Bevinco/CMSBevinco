@@ -4894,10 +4894,13 @@ function buildReportPayload(store, report, { includeKnowledge = false, context =
   // Limpia cualquier copia historica que pudiera haber quedado embebida en un
   // reporte. La biblioteca pertenece al nivel superior del store.
   const { criteriaDocuments: _criteriaDocuments, allClientNames: _allClientNames, ...reportData } = report;
+  // El historial de costos del local es solo del servidor (completaCostosFaltantes).
+  // Copiarlo en CADA reporte duplicaba el peso de la respuesta (24-dic).
+  const { ultimosCostos: _ultimosCostos, costosBuscados: _costosBuscados, ...clientData } = client || {};
 
   const payload = {
     ...reportData,
-    client,
+    client: client && clientData,
     period,
     // Los reportes mensuales traen su propio historial: las semanas del mes.
     history: Array.isArray(report.monthlyHistory) && report.monthlyHistory.length
