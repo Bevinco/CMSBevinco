@@ -129,3 +129,96 @@ test("a deep-frozen snapshot survives reads, writes and merges", async () => {
   await s.write(p); await s.write(q);
   assert.deepEqual((await s.read()).reports.map(x => x.d.n), [10, 20]);
 });
+
+// The generation of a report reads the CMS, learns costs for a minute or more
+// and saves at the end. Meanwhile the server saves those costs on its own.
+function clientPair(slow = 0) {
+  let data = { reports: [], periods: [], presence: {}, clients: [
+    { id: "c1", name: "Local", recipients: ["a@x"], categoryFamilies: {}, ultimosCostos: { sal: { costo: 5, fin: "2026-12-01" } } },
+    { id: "c2", name: "Otro" },
+  ] };
+  let version = 1, turn = Promise.resolve();
+  const wait = () => new Promise(r => setTimeout(r, slow));
+  // Like the row lock of the database: one save at a time, the rest find a newer version.
+  const save = async ({expected_at, changes}) => {
+    if (expected_at !== String(version)) return null;
+    await wait();
+    const next = { ...data, ...changes.fields };
+    for (const [k, list] of Object.entries(changes.lists)) next[k] = list.map(i => typeof i === "number" ? data[k][i] : i);
+    data = JSON.parse(JSON.stringify(next));
+    return String(++version);
+  };
+  async function request(path, options) {
+    if (!path.includes("/rpc/")) { await wait(); return Response.json([{ data, updated_at: String(version) }]); }
+    const result = turn.then(() => save(JSON.parse(options.body)));
+    turn = result;
+    return Response.json(await result);
+  }
+  const make = () => createCmsStore({url:"http://mock", headers:()=>({}), status:{}, prepare:()=>{}, request});
+  return { a: make(), make, now: () => data };
+}
+test("costs saved in the background do not reject the report being generated", async () => {
+  const { a, now } = clientPair();
+  const generation = await a.read();
+  generation.reports.unshift({ id: "r1" });
+  generation.clients[0].ultimosCostos.papa = { costo: 10, fin: "2026-12-22" };
+  const background = await a.read();
+  background.clients[0].ultimosCostos.papa = { costo: 10, fin: "2026-12-22" };
+  background.clients[0].ultimosCostos.sal = { costo: 7, fin: "2026-12-22" };
+  background.clients[0].costosBuscados = { ajo: "60" };
+  await a.write(background);
+  generation.clients[0].categoryFamilies = { verduras: "Verduras" };
+  generation.clients[0].ultimosCostos.tomate = { costo: 3, fin: "2026-12-15" };
+  generation.clients[0].ultimosCostos.sal = { costo: 6, fin: "2026-12-15" };
+  generation.clients[0].costosBuscados = { ajo: "59", pan: "59" };
+  await a.write(generation);
+  const [client] = now().clients;
+  assert.deepEqual(now().reports, [{ id: "r1" }]);
+  assert.deepEqual(client.categoryFamilies, { verduras: "Verduras" });
+  assert.deepEqual(client.ultimosCostos, {
+    sal: { costo: 7, fin: "2026-12-22" }, papa: { costo: 10, fin: "2026-12-22" }, tomate: { costo: 3, fin: "2026-12-15" },
+  });
+  assert.deepEqual(client.costosBuscados, { ajo: "59", pan: "59" });
+  assert.equal(client.name, "Local");
+});
+test("a client edited by a person while costs are saved keeps the edit", async () => {
+  const { a, now } = clientPair();
+  const person = await a.read(), background = await a.read();
+  person.clients[0].recipients = ["b@x"];
+  background.clients[0].ultimosCostos.papa = { costo: 1, fin: "2026-12-22" };
+  await a.write(person); await a.write(background);
+  assert.deepEqual(now().clients[0].recipients, ["b@x"]);
+  assert.equal(now().clients[0].ultimosCostos.papa.costo, 1);
+});
+test("two people editing the same client is still a conflict, with or without costs", async () => {
+  const { a, now } = clientPair();
+  const p = await a.read(), q = await a.read();
+  p.clients[0].recipients = ["b@x"]; p.clients[0].ultimosCostos.papa = { costo: 1, fin: "2026-12-22" };
+  q.clients[0].recipients = ["c@x"]; q.clients[0].ultimosCostos.ajo = { costo: 2, fin: "2026-12-22" };
+  await a.write(p);
+  await assert.rejects(a.write(q), { status: 409 });
+  assert.deepEqual(now().clients[0].recipients, ["b@x"]);
+  assert.equal(now().clients[0].ultimosCostos.ajo, undefined);
+});
+test("a deleted client is not brought back by its costs", async () => {
+  const { a, now } = clientPair();
+  const p = await a.read(), q = await a.read();
+  p.clients.shift(); q.clients[0].ultimosCostos.papa = { costo: 1, fin: "2026-12-22" };
+  await a.write(p);
+  await assert.rejects(a.write(q), { status: 409 });
+  assert.deepEqual(now().clients.map(c => c.id), ["c2"]);
+});
+test("many saves at once on different records all get their turn", async () => {
+  const { a, now } = clientPair(3);
+  const stores = await Promise.all(Array.from({ length: 12 }, () => a.read()));
+  await Promise.all(stores.map((store, i) => { store.presence["u" + i] = "disponible"; return a.write(store); }));
+  assert.equal(Object.keys(now().presence).length, 12);
+});
+test("a failed save does not block the ones behind it", async () => {
+  const { a, now } = clientPair(2);
+  const p = await a.read(), q = await a.read(), r = await a.read();
+  p.clients[0].name = "P"; q.clients[0].name = "Q"; r.clients[1].name = "R";
+  const [one, two, three] = await Promise.allSettled([a.write(p), a.write(q), a.write(r)]);
+  assert.deepEqual([one.status, two.status, three.status], ["fulfilled", "rejected", "fulfilled"]);
+  assert.deepEqual(now().clients.map(c => c.name), ["P", "R"]);
+});
