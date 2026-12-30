@@ -2256,6 +2256,15 @@ button:disabled {
   margin-top: 18px;
 }
 
+.historial-desde {
+  flex-wrap: wrap;
+  margin-top: 18px;
+}
+
+.historial-desde small {
+  flex: 1 1 260px;
+}
+
 .history-chart article {
   display: grid;
   gap: 7px;
