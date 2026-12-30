@@ -1,5 +1,6 @@
 import path from "node:path";
 import { createCmsStore } from "./cms-store.js";
+import { desdePrimeraAuditoria } from "./historial.js";
 import crypto from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
@@ -1534,6 +1535,11 @@ function lastFourPeriods(store, report, context = null) {
         return true;
       });
   }
+  weekly = desdePrimeraAuditoria(
+    weekly,
+    context?.periodsById.get(report.periodId) || store.periods.find((period) => period.id === report.periodId),
+    context?.clientsById.get(report.clientId) || store.clients.find((client) => client.id === report.clientId),
+  );
   const selectedIndex = weekly.findIndex((period) => period.id === report.periodId);
   if (selectedIndex === -1) return weekly.slice(-4);
   return weekly.slice(Math.max(0, selectedIndex - 3), selectedIndex + 1);
@@ -6960,18 +6966,27 @@ function dynamicReportData(store, report) {
 
 // Los periodos navegables desde la pagina: los reportes guardados del mismo
 // cliente (semanales y mensuales), del mas nuevo al mas viejo.
-function clientReportPeriodList(store, clientId) {
-  return (store.reports || [])
-    .filter((candidate) => candidate.clientId === clientId && candidate.summary)
+// Si el local tiene primera auditoria, las anteriores no se ofrecen.
+function clientReportPeriodList(store, report) {
+  const reportPeriods = (store.reports || [])
+    .filter((candidate) => candidate.clientId === report.clientId && candidate.summary)
     .map((candidate) => {
       const period = store.periods.find((item) => item.id === candidate.periodId);
       return {
+        id: candidate.periodId,
+        startsAt: period?.startsAt || "",
         reportId: candidate.id,
         label: period?.label || candidate.periodLabel || candidate.id,
         endsAt: period?.endsAt || "",
         monthly: Boolean(candidate.monthly),
       };
-    })
+    });
+  return desdePrimeraAuditoria(
+    reportPeriods,
+    store.periods.find((period) => period.id === report.periodId),
+    store.clients.find((client) => client.id === report.clientId),
+  )
+    .map(({ id: _id, startsAt: _startsAt, ...item }) => item)
     .sort((left, right) => String(right.endsAt).localeCompare(String(left.endsAt)));
 }
 
@@ -6982,7 +6997,7 @@ function renderDynamicReportHtml(store, report, options = {}) {
   const boot = {
     token: report.webToken,
     data: dynamicReportData(store, report),
-    periods: clientReportPeriodList(store, report.clientId),
+    periods: clientReportPeriodList(store, report),
   };
   const clientTitle = boot.data.client.name;
   return `<!doctype html>
@@ -8479,6 +8494,34 @@ app.patch("/api/module1/clients/:clientId/par-referencia", requireAuth, async (r
   client.parReferencia = { pid, label: periodo.label || "", startsAt: periodo.startsAt || "", endsAt: periodo.endsAt || "" };
   await writeStore(store);
   response.json({ parReferencia: client.parReferencia });
+});
+
+// Primera auditoria del historial de un local: {reportId} hace que los graficos
+// partan en la auditoria de ese reporte; {reportId: ""} vuelve a mostrar las
+// anteriores. Solo cambia lo que se muestra, no borra auditorias.
+app.patch("/api/module1/clients/:clientId/historial-desde", requireAuth, async (request, response) => {
+  const store = await readStore();
+  const client = store.clients.find((candidate) => candidate.id === request.params.clientId);
+  if (!client) { response.status(404).json({ error: "No se encontró el restaurante." }); return; }
+  const reportId = request.body?.reportId;
+  if (typeof reportId !== "string") { response.status(400).json({ error: "Indica el reporte de la primera auditoría." }); return; }
+  if (!reportId) {
+    delete client.historialDesde;
+  } else {
+    const report = store.reports.find((candidate) => candidate.id === reportId && candidate.clientId === client.id);
+    const period = report && store.periods.find((candidate) => candidate.id === report.periodId);
+    if (!report) { response.status(404).json({ error: "Ese reporte no es de este restaurante." }); return; }
+    if (report.monthly || !period?.startsAt) { response.status(400).json({ error: "La primera auditoría debe ser un reporte semanal con fechas." }); return; }
+    client.historialDesde = { periodId: period.id, label: period.label || "", startsAt: period.startsAt, endsAt: period.endsAt || "" };
+  }
+  await writeStore(store);
+  const context = createReportPayloadContext(store);
+  response.json({
+    historialDesde: client.historialDesde || null,
+    reports: store.reports
+      .filter((report) => report.clientId === client.id)
+      .map((report) => buildReportPayload(store, report, { context })),
+  });
 });
 
 app.patch("/api/module1/clients/:clientId/purchase-params", requireAuth, async (request, response) => {
@@ -11174,7 +11217,7 @@ app.get("/r/:token/data", async (request, response) => {
   }
   response.json({
     data: dynamicReportData(store, report),
-    periods: clientReportPeriodList(store, report.clientId),
+    periods: clientReportPeriodList(store, report),
   });
 });
 

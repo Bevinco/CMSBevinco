@@ -120,6 +120,8 @@ type Client = {
   sculptureBaseUrl?: string;
   area: string;
   recipients: string[];
+  // Primera auditoría que muestran los gráficos de historial de este local.
+  historialDesde?: { periodId: string; label: string; startsAt: string; endsAt: string };
 };
 
 type SculptureUnit = {
@@ -1105,6 +1107,7 @@ function App() {
   // cuyo boton on/off se esta guardando.
   const [excludedDraft, setExcludedDraft] = useState<string | null>(null);
   const [parRefSaving, setParRefSaving] = useState(false);
+  const [historialSaving, setHistorialSaving] = useState(false);
   const [togglingItems, setTogglingItems] = useState<Record<string, boolean>>({});
   const [workStatus, setWorkStatus] = useState<WorkStatus>("idle");
   const [error, setError] = useState("");
@@ -2141,6 +2144,33 @@ function App() {
       setWorkStatus("error");
     } finally {
       setParRefSaving(false);
+    }
+  }
+
+  // Primera auditoría del historial: los gráficos de este local parten en el
+  // reporte elegido y las siguientes se van sumando. Vacío = todas.
+  async function saveHistorialDesde(clientId: string, reportId: string) {
+    if (!clientId || historialSaving) return;
+    setHistorialSaving(true);
+    try {
+      const payload = await readJson<{ historialDesde: Client["historialDesde"] | null; reports: Report[] }>(await fetch(`/api/module1/clients/${clientId}/historial-desde`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reportId }),
+      }));
+      const nuevos = new Map(payload.reports.map((report) => [report.id, report]));
+      setClients((current) => current.map((client) => (client.id === clientId ? { ...client, historialDesde: payload.historialDesde || undefined } : client)));
+      setReports((current) => current.map((report) => nuevos.get(report.id) || report));
+      setSelectedReport((current) => (current ? nuevos.get(current.id) || current : current));
+      setError(payload.historialDesde
+        ? `Listo: el historial de este local parte en ${payload.historialDesde.label}. Vuelve a abrir el PDF o el enlace para verlo.`
+        : "Listo: el historial vuelve a mostrar las auditorías anteriores.");
+      setWorkStatus("ready");
+    } catch (historialError) {
+      setError(historialError instanceof Error ? historialError.message : "No se pudo cambiar la primera auditoría.");
+      setWorkStatus("error");
+    } finally {
+      setHistorialSaving(false);
     }
   }
 
@@ -3841,6 +3871,23 @@ function App() {
                   </article>
                 ))}
               </div>
+              {selectedReport?.client ? (
+                <div className="action-row historial-desde">
+                  <small className="muted-copy">
+                    {selectedReport.client.historialDesde
+                      ? <>El historial de este local parte en <b>{selectedReport.client.historialDesde.label}</b>. Las auditorías anteriores siguen guardadas.</>
+                      : "Para que los gráficos partan en esta auditoría, sin las anteriores, márcala como la primera. No se borra nada."}
+                  </small>
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    disabled={historialSaving}
+                    onClick={() => saveHistorialDesde(selectedReport.clientId, selectedReport.client?.historialDesde ? "" : selectedReport.id)}
+                  >
+                    {historialSaving ? "Guardando..." : selectedReport.client.historialDesde ? "Mostrar las anteriores" : "Usar como primera auditoría"}
+                  </button>
+                </div>
+              ) : null}
           </section>
 
           <section className="module-grid">
